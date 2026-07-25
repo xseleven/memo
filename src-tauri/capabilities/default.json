@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Capabilities for all windows (memo-* and trash). Custom commands are implicitly allowed in Tauri v2; core:default grants the invoke channel and core helpers.",
+  "windows": ["*"],
+  "permissions": ["core:default"]
+}

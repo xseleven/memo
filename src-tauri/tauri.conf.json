@@ -1,0 +1,23 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Memo",
+  "version": "0.1.0",
+  "identifier": "com.memo.app",
+  "build": {
+    "frontendDist": "../frontend",
+    "beforeDevCommand": "deno task bundle",
+    "beforeBuildCommand": "deno task bundle"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/icon.ico", "icons/icon.png"]
+  }
+}

@@ -1,0 +1,19 @@
+# Rust
+src-tauri/target
+**/*.rs.bk
+
+# Tauri generated
+src-tauri/gen/
+
+# Frontend build output (index.html is a committed source; only the bundle is generated)
+frontend/dist/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+
+# OpenCode
+.omo/

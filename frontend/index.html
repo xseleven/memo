@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Memo</title>
+    <style>
+      :root {
+        --text: #111;
+        --titlebar-h: 30px;
+      }
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        overflow: hidden;
+      }
+      body {
+        font-family: "Segoe UI", -apple-system, Roboto, sans-serif;
+        font-size: 14px;
+        color: var(--text);
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      #app { width: 100vw; height: 100vh; }
+
+      /* ---- memo window ---- */
+      .memo {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        width: 100vw;
+        height: 100vh;
+        background: var(--color, #fff9c4);
+        overflow: hidden;
+      }
+      .titlebar {
+        display: flex;
+        align-items: center;
+        gap: 3px;
+        height: var(--titlebar-h);
+        padding: 0 4px 0 4px;
+        flex: 0 0 var(--titlebar-h);
+        border-bottom: 1px solid rgba(0, 0, 0, 0.12);
+        cursor: default;
+      }
+      .title {
+        font-weight: 600;
+        font-size: 13px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .title .rename {
+        width: 100%;
+        font: inherit;
+        font-weight: 600;
+        color: inherit;
+        background: rgba(255, 255, 255, 0.6);
+        border: 1px solid rgba(0, 0, 0, 0.35);
+        border-radius: 3px;
+        padding: 0 3px;
+        outline: none;
+      }
+      .spacer { flex: 1 1 auto; }
+      .btns {
+        display: flex;
+        align-items: center;
+        gap: 1px;
+        flex: 0 0 auto;
+      }
+      .btn {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        font-size: 14px;
+        line-height: 1;
+        padding: 4px 6px;
+        border-radius: 4px;
+        color: var(--text);
+      }
+      .btn:hover { background: rgba(0, 0, 0, 0.12); }
+      .btn:active { background: rgba(0, 0, 0, 0.22); }
+      .btn.active { background: rgba(0, 0, 0, 0.20); }
+
+      .content {
+        position: relative;
+        flex: 1 1 auto;
+        overflow: auto;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      /* Thin, transparent-track scrollbars: shown only when content overflows
+         (overflow:auto), so short memos show nothing. Applies to the content
+         scroller and the editor textarea. */
+      .content::-webkit-scrollbar,
+      .editor::-webkit-scrollbar { width: 8px; height: 8px; }
+      .content::-webkit-scrollbar-track,
+      .editor::-webkit-scrollbar-track { background: transparent; }
+      .content::-webkit-scrollbar-thumb,
+      .editor::-webkit-scrollbar-thumb {
+        background: rgba(0, 0, 0, 0.22);
+        border-radius: 4px;
+      }
+      .content::-webkit-scrollbar-thumb:hover,
+      .editor::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.38); }
+      .editor {
+        width: 100%;
+        height: 100%;
+        border: none;
+        outline: none;
+        resize: none;
+        background: transparent;
+        color: inherit;
+        font-family: var(--memo-font-family, "Cascadia Code", "Consolas", "Segoe UI", monospace);
+        font-size: var(--memo-font-size, 13px);
+        line-height: 1.45;
+        padding: 8px 10px;
+      }
+      .preview {
+        padding: 8px 12px;
+        font-family: var(--memo-font-family, "Segoe UI", -apple-system, Roboto, sans-serif);
+        font-size: var(--memo-font-size, 14px);
+        line-height: 1.5;
+        min-height: 100%;
+      }
+      .preview h1, .preview h2, .preview h3 { margin: 0.4em 0 0.2em; }
+      .preview p { margin: 0.3em 0; }
+      .preview pre {
+        background: rgba(0, 0, 0, 0.08);
+        padding: 6px 8px;
+        border-radius: 4px;
+        overflow: auto;
+      }
+      .preview code {
+        font-family: "Cascadia Code", "Consolas", monospace;
+        font-size: 12px;
+      }
+      .preview :not(pre) > code {
+        background: rgba(0, 0, 0, 0.08);
+        padding: 0 3px;
+        border-radius: 3px;
+      }
+      .preview ul, .preview ol { padding-left: 1.4em; }
+      .preview a { color: #1565c0; }
+      .preview blockquote {
+        margin: 0.3em 0;
+        padding-left: 8px;
+        border-left: 3px solid rgba(0, 0, 0, 0.25);
+        color: rgba(0, 0, 0, 0.7);
+      }
+
+      .ic {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1;
+        padding: 4px 5px;
+        border-radius: 4px;
+        color: var(--text);
+        flex: 0 0 auto;
+      }
+      .ic:hover { background: rgba(0, 0, 0, 0.12); }
+      .font-btn { font-size: 11px; font-weight: 700; }
+
+      .dropdown {
+        position: fixed;
+        z-index: 1000;
+        min-width: 150px;
+        background: #ffffff;
+        color: #111;
+        border: 1px solid rgba(0, 0, 0, 0.18);
+        border-radius: 6px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.22);
+        padding: 4px 0;
+        -webkit-user-select: none;
+        user-select: none;
+      }
+      .dd-item {
+        display: block;
+        width: 100%;
+        text-align: left;
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        font-size: 13px;
+        color: #111;
+        padding: 6px 14px;
+      }
+      .dd-item:hover { background: rgba(0, 0, 0, 0.08); }
+
+      /* Font picker: searchable list of all installed fonts */
+      .font-menu { width: 210px; max-width: 90vw; }
+      .font-search {
+        width: 100%;
+        box-sizing: border-box;
+        margin: 0 0 4px;
+        padding: 5px 8px;
+        border: 1px solid rgba(0, 0, 0, 0.2);
+        border-radius: 4px;
+        font-size: 13px;
+        outline: none;
+      }
+      .font-list { max-height: 280px; overflow-y: auto; }
+
+      .color-menu { padding: 6px; }
+      .color-grid {
+        display: grid;
+        grid-template-columns: repeat(4, 26px);
+        gap: 5px;
+      }
+      .color-swatch {
+        width: 26px;
+        height: 26px;
+        border-radius: 5px;
+        border: 1px solid rgba(0, 0, 0, 0.22);
+        cursor: pointer;
+        padding: 0;
+      }
+      .color-swatch:hover { transform: scale(1.12); }
+      .color-swatch.active {
+        box-shadow: 0 0 0 2px #fff, 0 0 0 4px rgba(0, 0, 0, 0.65);
+      }
+
+      /* Pin: one unified glyph; dimmed when not pinned */
+      .btn.pin:not(.active) { opacity: 0.45; }
+
+      /* Delete rendered as a window close button (red on hover) */
+      .btn.delete { font-size: 15px; font-weight: 700; padding: 4px 8px; }
+      .btn.delete:hover { background: #e81123; color: #fff; opacity: 1; }
+
+      .hidden { display: none !important; }
+
+      .mode-toggle {
+        position: absolute;
+        right: 8px;
+        bottom: 6px;
+        font-size: 11px;
+        background: rgba(255, 255, 255, 0.45);
+        border: 1px solid rgba(0, 0, 0, 0.18);
+        border-radius: 10px;
+        padding: 2px 8px;
+        cursor: pointer;
+        color: var(--text);
+        line-height: 1.4;
+      }
+      .mode-toggle:hover { background: rgba(255, 255, 255, 0.75); }
+
+      .resize-grip {
+        position: absolute;
+        right: 0;
+        bottom: 0;
+        width: 16px;
+        height: 16px;
+        cursor: nwse-resize;
+        background:
+          linear-gradient(135deg, transparent 50%, rgba(0, 0, 0, 0.25) 50%, rgba(0, 0, 0, 0.25) 60%, transparent 60%, transparent 72%, rgba(0, 0, 0, 0.25) 72%, rgba(0, 0, 0, 0.25) 82%, transparent 82%);
+      }
+
+      /* ---- trash window ---- */
+      .trash {
+        display: flex;
+        flex-direction: column;
+        width: 100vw;
+        height: 100vh;
+        background: #f6f6f8;
+        color: #111;
+        overflow: hidden;
+      }
+      .trash header {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        padding: 10px 14px;
+        border-bottom: 1px solid #ddd;
+        flex: 0 0 auto;
+      }
+      .trash header h1 { font-size: 16px; margin: 0; flex: 1 1 auto; }
+      .trash .empty-btn {
+        background: #e53935;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        padding: 6px 10px;
+        cursor: pointer;
+        font-size: 13px;
+      }
+      .trash .empty-btn:hover { background: #d32f2f; }
+      .trash .list {
+        flex: 1 1 auto;
+        overflow: auto;
+        padding: 8px;
+      }
+      .trash .row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        background: #fff;
+        border: 1px solid #e3e3e8;
+        border-radius: 6px;
+        padding: 8px 10px;
+        margin-bottom: 6px;
+      }
+      .trash .row .info { flex: 1 1 auto; min-width: 0; }
+      .trash .row .t { font-weight: 600; font-size: 14px; }
+      .trash .row .s {
+        font-size: 12px;
+        color: #666;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .trash .row button {
+        border: 1px solid #ccc;
+        background: #fff;
+        border-radius: 4px;
+        padding: 4px 8px;
+        cursor: pointer;
+        font-size: 12px;
+        flex: 0 0 auto;
+      }
+      .trash .row .restore:hover { border-color: #2e7d32; color: #2e7d32; }
+      .trash .row .purge:hover { border-color: #c62828; color: #c62828; }
+      .trash .empty-state { padding: 24px; text-align: center; color: #888; }
+
+      /* ---- settings window ---- */
+      .settings {
+        display: flex;
+        flex-direction: column;
+        width: 100vw;
+        height: 100vh;
+        background: #f6f6f8;
+        color: #111;
+        overflow: hidden;
+      }
+      .settings header {
+        padding: 12px 16px;
+        border-bottom: 1px solid #ddd;
+        flex: 0 0 auto;
+      }
+      .settings header h1 { font-size: 16px; margin: 0; }
+      .settings .body {
+        flex: 1 1 auto;
+        overflow: auto;
+        padding: 14px 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+      }
+      .settings .row { display: flex; flex-direction: column; gap: 6px; }
+      .settings .row > label { font-size: 13px; font-weight: 600; color: #333; }
+      .settings .row input[type="number"],
+      .settings .row input[type="text"] {
+        padding: 6px 8px;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        font-size: 13px;
+        outline: none;
+        background: #fff;
+        -webkit-user-select: text;
+        user-select: text;
+      }
+      .settings .row input:focus { border-color: #1565c0; }
+      .settings .size { display: flex; align-items: center; gap: 8px; }
+      .settings .size input { width: 100px; }
+      .settings .num { width: 100px; }
+      .settings .font-val {
+        text-align: left;
+        background: #fff;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        padding: 6px 10px;
+        font-size: 13px;
+        cursor: pointer;
+        min-width: 200px;
+      }
+      .settings .font-val:hover { border-color: #1565c0; }
+      .settings .db-loc { display: flex; gap: 6px; }
+      .settings .db-loc input { flex: 1 1 auto; min-width: 0; color: #555; }
+      .settings .db-loc button {
+        flex: 0 0 auto;
+        padding: 6px 10px;
+        border: 1px solid #ccc;
+        background: #fff;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 13px;
+      }
+      .settings .db-loc button:hover { border-color: #1565c0; color: #1565c0; }
+      .settings .row.check { flex-direction: row; align-items: center; gap: 10px; }
+      .settings .row.check > label { flex: 1 1 auto; }
+      .settings .row.check input { width: 18px; height: 18px; cursor: pointer; }
+      .settings .actions { display: flex; align-items: center; gap: 12px; margin-top: 4px; }
+      .settings .save {
+        background: #1565c0;
+        color: #fff;
+        border: none;
+        border-radius: 4px;
+        padding: 8px 20px;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .settings .save:hover { background: #0d47a1; }
+      .settings .status { font-size: 12px; color: #555; }
+    </style>
+  </head>
+  <body>
+    <div id="app"></div>
+    <script type="module" src="./dist/main.js"></script>
+  </body>
+</html>

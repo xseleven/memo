@@ -1,0 +1,16 @@
+{
+  "version": "5",
+  "specifiers": {
+    "npm:marked@12": "12.0.2"
+  },
+  "npm": {
+    "marked@12.0.2": {
+      "integrity": "sha512-qXUm7e/YKFoqFPYPa3Ukg9xlI5cyAtGmyEIzMfW//m6kXwCy2Ps9DYf5ioijFKQ8qyuscrHoY04iJGctu2Kg0Q==",
+      "bin": true
+    }
+  },
+  "remote": {
+    "https://esm.sh/marked@12.0.2": "8dea80a91c5e1722780d4056614fb6f7f8fb57da746e876ee0abac4f79761457",
+    "https://esm.sh/marked@12.0.2/denonext/marked.mjs": "7d1c6d592f4403894f962ff5c22a94345179d5746b0bd309de13536b43fca1de"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "tasks": {
+    "bundle": "deno bundle --platform=browser frontend/src/main.ts -o frontend/dist/main.js",
+    "dev": "cargo tauri dev",
+    "build": "cargo tauri build"
+  },
+  "compilerOptions": {
+    "lib": ["dom", "dom.iterable", "dom.asynciterable", "deno.ns"]
+  }
+}
