@@ -221,6 +221,8 @@ pub fn memo_soft_delete(id: i64, app: AppHandle, db: State<'_, Db>) -> Result<()
         // a frozen white window that never re-renders.
         let _ = w.destroy();
     }
+    // `emit_to` is a no-op when no `trash` window is open yet.
+    let _ = app.emit_to("trash", "trash-changed", ());
     Ok(())
 }
 
@@ -461,16 +463,31 @@ pub fn win_outer_position(window: WebviewWindow) -> Result<(f64, f64), String> {
     Ok((pos.x as f64 / scale, pos.y as f64 / scale))
 }
 
-/// Move the window to the logical top-left `(x, y)`, magnetically snapping each
-/// edge to the current monitor's WORK area (taskbar excluded) when within
-/// `SNAP_PX`. The target comes from the frontend's pure pointer-delta math, so
-/// the window never reads its own position back mid-drag: no feedback loop, and
-/// the snap releases cleanly once the pointer leaves the snap zone. This is the
-/// custom (non-OS) drag for memo windows, which are non-resizable to disable
-/// Aero Snap and therefore can't use the OS drag-and-snap either.
+/// Move the window to the logical top-left `(x, y)`, magnetically snapping:
+/// (1) each edge to the current monitor's WORK area (taskbar excluded) when
+///     within `SNAP_PX` (existing behavior), AND
+/// (2) when the dragged memo is COLLAPSED, each edge to a sibling collapsed
+///     memo's edges when within `SNAP_PX` — so minimized memos "stick" to each
+///     other like magnets, arranging into neat rows/columns. Engages only when
+///     both the dragged memo and the sibling are collapsed (small titlebar-only
+///     height); expanded memos are not snap targets.
+///
+/// The target comes from the frontend's pure pointer-delta math, so the window
+/// never reads its own position back mid-drag: no feedback loop, and the snap
+/// releases cleanly once the pointer leaves the snap zone. This is the custom
+/// (non-OS) drag for memo windows, which are non-resizable to disable Aero
+/// Snap and therefore can't use the OS drag-and-snap either.
 #[tauri::command]
-pub fn win_snap_move(window: WebviewWindow, x: f64, y: f64) -> Result<(), String> {
+pub fn win_snap_move(
+    app: AppHandle,
+    window: WebviewWindow,
+    x: f64,
+    y: f64,
+) -> Result<(), String> {
     const SNAP_PX: f64 = 16.0;
+    // Collapsed memos are just a titlebar (~28-36px tall); expanded memos are
+    // >= 90px (MIN_EXPANDED_H). 60px cleanly separates the two.
+    const COLLAPSED_H_MAX: f64 = 60.0;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let size = window.outer_size().map_err(|e| e.to_string())?;
     let w = size.width as f64 / scale;
@@ -479,6 +496,8 @@ pub fn win_snap_move(window: WebviewWindow, x: f64, y: f64) -> Result<(), String
 
     let mut nx = x;
     let mut ny = y;
+
+    // (1) Monitor work-area edge snap.
     if (nx - wa.left).abs() <= SNAP_PX {
         nx = wa.left;
     }
@@ -492,9 +511,96 @@ pub fn win_snap_move(window: WebviewWindow, x: f64, y: f64) -> Result<(), String
         ny = wa.bottom - h;
     }
 
+    // (2) Collapsed-memo sibling snap. Sibling geometry is read fresh each
+    // frame; only the dragged window ever moves (Windows gives mouse capture to
+    // one window at a time), so sibling reads don't reintroduce a feedback loop.
+    if h <= COLLAPSED_H_MAX {
+        let self_label = window.label().to_string();
+        let siblings: Vec<(f64, f64, f64, f64)> = app
+            .webview_windows()
+            .into_values()
+            .filter(|o| o.label() != self_label && o.label().starts_with("memo-"))
+            .filter(|o| o.is_visible().unwrap_or(false))
+            .filter_map(|o| {
+                let osize = o.outer_size().ok()?;
+                let opos = o.outer_position().ok()?;
+                let ow = osize.width as f64 / scale;
+                let oh = osize.height as f64 / scale;
+                if oh > COLLAPSED_H_MAX {
+                    return None;
+                }
+                Some((opos.x as f64 / scale, opos.y as f64 / scale, ow, oh))
+            })
+            .collect();
+
+        apply_sibling_snap(&siblings, &mut nx, &mut ny, w, h, SNAP_PX);
+    }
+
     window
         .set_position(LogicalPosition::new(nx, ny))
         .map_err(|e| e.to_string())
+}
+
+/// For each sibling rect `(sx, sy, sw, sh)`, consider all pairings of the
+/// dragged window's vertical edges (left/right) with the sibling's vertical
+/// edges; when a pair is within `snap_px` AND the two rects overlap on Y
+/// (with `snap_px` slack so a memo just barely outside still engages), the
+/// smallest delta wins. Symmetric logic runs for horizontal edges with X
+/// overlap. This yields both flush alignment (same-side edges coincide) and
+/// side-by-side / stacked attachment (opposite-side edges touch).
+fn apply_sibling_snap(
+    siblings: &[(f64, f64, f64, f64)],
+    nx: &mut f64,
+    ny: &mut f64,
+    w: f64,
+    h: f64,
+    snap_px: f64,
+) {
+    let d_left = *nx;
+    let d_right = *nx + w;
+    let d_top = *ny;
+    let d_bottom = *ny + h;
+    let mut best_x: Option<f64> = None;
+    let mut best_y: Option<f64> = None;
+
+    for &(sx, sy, sw, sh) in siblings {
+        let s_left = sx;
+        let s_right = sx + sw;
+        let s_top = sy;
+        let s_bottom = sy + sh;
+
+        // Y overlap with snap_px slack: positive = overlap amount, negative = gap.
+        let y_overlap = d_bottom.min(s_bottom) - d_top.max(s_top);
+        if y_overlap >= -snap_px {
+            for &d_e in &[d_left, d_right] {
+                for &s_e in &[s_left, s_right] {
+                    let delta = s_e - d_e;
+                    if delta.abs() <= snap_px && best_x.map_or(true, |b| delta.abs() < b.abs()) {
+                        best_x = Some(delta);
+                    }
+                }
+            }
+        }
+
+        let x_overlap = d_right.min(s_right) - d_left.max(s_left);
+        if x_overlap >= -snap_px {
+            for &d_e in &[d_top, d_bottom] {
+                for &s_e in &[s_top, s_bottom] {
+                    let delta = s_e - d_e;
+                    if delta.abs() <= snap_px && best_y.map_or(true, |b| delta.abs() < b.abs()) {
+                        best_y = Some(delta);
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(dx) = best_x {
+        *nx += dx;
+    }
+    if let Some(dy) = best_y {
+        *ny += dy;
+    }
 }
 
 struct WorkArea {
@@ -643,88 +749,57 @@ pub fn win_set_always_on_top(window: WebviewWindow, on_top: bool) -> Result<(), 
 }
 
 // ---------------------------------------------------------------------------
-// System font enumeration (Windows registry: HKLM + HKCU)
+// System font enumeration (GDI: EnumFontFamiliesExW)
 // ---------------------------------------------------------------------------
 
-/// Installed font family names, suitable for CSS `font-family`. Read from the
-/// Windows font registry; value names like "Arial Bold (TrueType)" are reduced
-/// to the family "Arial" by stripping the descriptor and trailing style words.
+/// Installed font family names, suitable for CSS `font-family`. Enumerated via
+/// GDI, which returns names **localized to the user's UI language** (Korean
+/// Windows shows "맑은 고딕" instead of "Malgun Gothic"). Chromium accepts
+/// localized names in `font-family`, so the value can be used directly.
 #[tauri::command]
 pub fn list_system_fonts() -> Vec<String> {
     use std::collections::BTreeSet;
-    use winreg::enums::*;
-    use winreg::RegKey;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::sync::Mutex;
+    use windows_sys::Win32::Graphics::Gdi::{
+        EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
+    };
 
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    const SUBKEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts";
-    for root in [
-        RegKey::predef(HKEY_LOCAL_MACHINE),
-        RegKey::predef(HKEY_CURRENT_USER),
-    ] {
-        let Ok(key) = root.open_subkey(SUBKEY) else {
-            continue;
-        };
-        let names: Vec<String> = key
-            .enum_values()
-            .filter_map(|r| r.ok())
-            .map(|(name, _)| name)
-            .collect();
-        for name in names {
-            if let Some(family) = extract_family(&name) {
-                set.insert(family);
-            }
+    extern "system" fn enum_proc(
+        lf: *const LOGFONTW,
+        _tm: *const TEXTMETRICW,
+        _ftype: u32,
+        lparam: isize,
+    ) -> i32 {
+        if lf.is_null() {
+            return 1;
         }
+        let face = unsafe { (*lf).lfFaceName };
+        let len = face.iter().position(|&c| c == 0).unwrap_or(face.len());
+        if len == 0 {
+            return 1;
+        }
+        let s = OsString::from_wide(&face[..len]).to_string_lossy().into_owned();
+        let collected = unsafe { &*(lparam as *const Mutex<BTreeSet<String>>) };
+        collected.lock().unwrap().insert(s);
+        1
     }
-    set.into_iter().collect()
-}
 
-/// "Arial Bold (TrueType)" -> "Arial"; "Segoe UI (TrueType)" -> "Segoe UI".
-/// Keeps compound families (e.g. "Arial Black") intact by not treating "Black"
-/// as a weight suffix.
-fn extract_family(raw: &str) -> Option<String> {
-    let mut s = raw.trim();
-    if let Some(idx) = s.rfind(" (") {
-        s = s[..idx].trim_end();
-    }
-    let lower = s.to_lowercase();
-    const SUFFIXES: &[&str] = &[
-        "bold italic",
-        "semibold italic",
-        "light italic",
-        "medium italic",
-        "semibold",
-        "extralight",
-        "extrabold",
-        "regular",
-        "italic",
-        "oblique",
-        "light",
-        "medium",
-        "thin",
-        "condensed",
-        "book",
-        "heavy",
-        "demibold",
-        "demi",
-        "normal",
-        "ultrabold",
-        "ultra",
-        "bold",
-    ];
-    for suf in SUFFIXES {
-        if lower == *suf {
-            return None;
-        }
-        let with_space = format!(" {suf}");
-        if lower.ends_with(with_space.as_str()) {
-            s = s[..s.len().saturating_sub(suf.len() + 1)].trim_end();
-            break;
+    let collected: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+    // Empty lfFaceName + DEFAULT_CHARSET → GDI calls back once per family,
+    // reading each font's own localized `name` table for the UI locale.
+    unsafe {
+        let hdc = GetDC(std::ptr::null_mut());
+        if !hdc.is_null() {
+            let mut lf: LOGFONTW = std::mem::zeroed();
+            lf.lfCharSet = DEFAULT_CHARSET;
+            let lparam = &collected as *const _ as isize;
+            EnumFontFamiliesExW(hdc, &lf, Some(enum_proc), lparam, 0);
+            ReleaseDC(std::ptr::null_mut(), hdc);
         }
     }
-    let s = s.trim();
-    if s.is_empty() {
-        None
-    } else {
-        Some(s.to_string())
-    }
+
+    collected.into_inner().unwrap().into_iter().collect()
 }

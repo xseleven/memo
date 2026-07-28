@@ -1,7 +1,10 @@
 import { invoke, currentWindow, type Memo, type SaveMemo, type Settings } from "./tauri.ts";
 import { renderMarkdown } from "./markdown.ts";
 
-const MIN_COLLAPSED_W = 120;
+// Fixed width for every collapsed memo so minimized memos stay uniform and
+// align neatly into rows/columns regardless of title length or session — the
+// width is no longer re-measured (which varied across open/close cycles).
+const COLLAPSED_W = 180;
 
 // Minimum EXPANDED size (logical px): every titlebar control + >=5 chars of
 // title, and >=1 line of content. The OS min-size floor blocks manual resize
@@ -9,7 +12,7 @@ const MIN_COLLAPSED_W = 120;
 const MIN_EXPANDED_W = 260;
 const MIN_EXPANDED_H = 90;
 const COLLAPSED_MIN_W = 40;
-const COLLAPSED_MIN_H = 30;
+const COLLAPSED_MIN_H = 20;
 
 // 16 post-it friendly colors (Material 100/200 pastel shades); all remain
 // readable with the default black text (#111). Used by the color picker.
@@ -610,7 +613,7 @@ async function applyCollapsedSize(): Promise<void> {
   closeMenu();
 
   const tbH = els.titlebar.offsetHeight;
-  const tbW = Math.max(measureTitlebarNaturalWidth(), MIN_COLLAPSED_W);
+  const tbW = COLLAPSED_W;
 
   await invoke("win_set_min_size", { width: COLLAPSED_MIN_W, height: COLLAPSED_MIN_H });
   await invoke("win_set_size", { width: tbW, height: tbH });
@@ -644,20 +647,6 @@ async function expand(): Promise<void> {
   // Re-apply the expanded floor so manual resize can't shrink below it.
   await invoke("win_set_min_size", { width: MIN_EXPANDED_W, height: MIN_EXPANDED_H });
   scheduleSave();
-}
-
-// Measure the titlebar's natural (shrink-to-fit) width by cloning it off-screen.
-function measureTitlebarNaturalWidth(): number {
-  const clone = els.titlebar.cloneNode(true) as HTMLElement;
-  clone.style.position = "fixed";
-  clone.style.left = "-9999px";
-  clone.style.top = "0";
-  clone.style.width = "max-content";
-  clone.style.visibility = "hidden";
-  document.body.appendChild(clone);
-  const w = clone.offsetWidth;
-  document.body.removeChild(clone);
-  return w;
 }
 
 // ---------------------------------------------------------------------------

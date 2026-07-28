@@ -22,11 +22,10 @@ export async function mountSettings(): Promise<void> {
       </div>
       <div class="row">
         <label>Default font</label>
-        <button class="font-val" data-el="fontBtn">${s.default_font ? escapeHtml(s.default_font) : "Default"}</button>
-      </div>
-      <div class="row">
-        <label>Default font size (px)</label>
-        <input type="number" class="num" data-k="default_font_size" min="8" max="72" step="1" value="${s.default_font_size}" />
+        <div class="font-controls">
+          <button class="font-val" data-el="fontBtn">${s.default_font ? escapeHtml(s.default_font) : "Default"}</button>
+          <input type="number" class="num" data-k="default_font_size" min="8" max="72" step="1" value="${s.default_font_size}" title="Font size (px)" />
+        </div>
       </div>
       <div class="row">
         <label>Data file location</label>

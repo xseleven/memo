@@ -7,7 +7,7 @@
     <style>
       :root {
         --text: #111;
-        --titlebar-h: 30px;
+        --titlebar-h: 28px;
       }
       * { box-sizing: border-box; }
       html, body {
@@ -40,7 +40,7 @@
         align-items: center;
         gap: 3px;
         height: var(--titlebar-h);
-        padding: 0 4px 0 4px;
+        padding: 0 4px;
         flex: 0 0 var(--titlebar-h);
         border-bottom: 1px solid rgba(0, 0, 0, 0.12);
         cursor: default;
@@ -69,17 +69,17 @@
       .btns {
         display: flex;
         align-items: center;
-        gap: 1px;
+        gap: 2px;
         flex: 0 0 auto;
       }
       .btn {
         background: transparent;
         border: none;
         cursor: pointer;
-        font-size: 14px;
+        font-size: 13px;
         line-height: 1;
-        padding: 4px 6px;
-        border-radius: 4px;
+        padding: 2px 6px;
+        border-radius: 3px;
         color: var(--text);
       }
       .btn:hover { background: rgba(0, 0, 0, 0.12); }
@@ -89,24 +89,28 @@
       .content {
         position: relative;
         flex: 1 1 auto;
-        overflow: auto;
+        /* overflow:hidden — the editor textarea and preview each scroll
+           themselves. Letting .content scroll caused a permanent phantom
+           scrollbar (textarea at height:100% can round-overflow by ~1px) and
+           a double scrollbar once the content grew. */
+        overflow: hidden;
         -webkit-user-select: text;
         user-select: text;
       }
       /* Thin, transparent-track scrollbars: shown only when content overflows
-         (overflow:auto), so short memos show nothing. Applies to the content
-         scroller and the editor textarea. */
-      .content::-webkit-scrollbar,
-      .editor::-webkit-scrollbar { width: 8px; height: 8px; }
-      .content::-webkit-scrollbar-track,
-      .editor::-webkit-scrollbar-track { background: transparent; }
-      .content::-webkit-scrollbar-thumb,
-      .editor::-webkit-scrollbar-thumb {
+         (overflow:auto), so short memos show nothing. The editor textarea and
+         the preview pane each own their own scroll. */
+      .editor::-webkit-scrollbar,
+      .preview::-webkit-scrollbar { width: 8px; height: 8px; }
+      .editor::-webkit-scrollbar-track,
+      .preview::-webkit-scrollbar-track { background: transparent; }
+      .editor::-webkit-scrollbar-thumb,
+      .preview::-webkit-scrollbar-thumb {
         background: rgba(0, 0, 0, 0.22);
         border-radius: 4px;
       }
-      .content::-webkit-scrollbar-thumb:hover,
-      .editor::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.38); }
+      .editor::-webkit-scrollbar-thumb:hover,
+      .preview::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, 0.38); }
       .editor {
         width: 100%;
         height: 100%;
@@ -125,7 +129,11 @@
         font-family: var(--memo-font-family, "Segoe UI", -apple-system, Roboto, sans-serif);
         font-size: var(--memo-font-size, 14px);
         line-height: 1.5;
-        min-height: 100%;
+        /* Fill the content area and scroll internally. min-height:100% + the
+           parent's overflow:hidden previously let long preview content push
+           the .content scroller into a second, parallel scrollbar. */
+        height: 100%;
+        overflow: auto;
       }
       .preview h1, .preview h2, .preview h3 { margin: 0.4em 0 0.2em; }
       .preview p { margin: 0.3em 0; }
@@ -159,8 +167,8 @@
         cursor: pointer;
         font-size: 13px;
         line-height: 1;
-        padding: 4px 5px;
-        border-radius: 4px;
+        padding: 2px 6px;
+        border-radius: 3px;
         color: var(--text);
         flex: 0 0 auto;
       }
@@ -230,7 +238,7 @@
       .btn.pin:not(.active) { opacity: 0.45; }
 
       /* Delete rendered as a window close button (red on hover) */
-      .btn.delete { font-size: 15px; font-weight: 700; padding: 4px 8px; }
+      .btn.delete { font-size: 14px; font-weight: 700; padding: 2px 7px; }
       .btn.delete:hover { background: #e81123; color: #fff; opacity: 1; }
 
       .hidden { display: none !important; }
@@ -376,9 +384,11 @@
         padding: 6px 10px;
         font-size: 13px;
         cursor: pointer;
-        min-width: 200px;
       }
       .settings .font-val:hover { border-color: #1565c0; }
+      .settings .font-controls { display: flex; gap: 6px; align-items: stretch; }
+      .settings .font-controls .font-val { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .settings .font-controls .num { flex: 0 0 auto; width: 92px; }
       .settings .db-loc { display: flex; gap: 6px; }
       .settings .db-loc input { flex: 1 1 auto; min-width: 0; color: #555; }
       .settings .db-loc button {

@@ -86,7 +86,15 @@ opens a small markdown memo window. Built with **Tauri v2** (Rust backend) +
   a screen edge of the monitor's work area (taskbar excluded) the window
   **magnetically snaps** to it (`MonitorFromWindow` + `GetMonitorInfoW` work
   area). The window is non-resizable so Aero Snap is off, which is why this
-  custom drag is used instead of the OS drag.
+  custom drag is used instead of the OS drag. **When the dragged memo is
+  collapsed**, `win_snap_move` also magnetically snaps its edges to the edges
+  of sibling collapsed memos (every pairing of left/right and top/bottom is
+  considered when within 16px and the two windows overlap on the
+  perpendicular axis), so minimized memos stick together into tidy
+  rows/columns — side-by-side, stacked, or flush-aligned. Expanded memos are
+  never snap targets (a 60px height threshold distinguishes collapsed from
+  expanded). Sibling geometry is read fresh each frame; because Windows gives
+  mouse capture to one window at a time, this introduces no feedback loop.
 - **Color:** a random post-it color assigned on creation (bright palette with
   black-text readability). Default text color `#111`. Palette (Material light
   shades): `#FFF9C4` yellow, `#F8BBD0` pink, `#B3E5FC` blue, `#C5E1A5` green,
@@ -217,7 +225,9 @@ Tauri commands: `memo_create`, `memo_get`, `memo_save`, `memo_list_active`,
 `trash_restore`, `trash_purge`, `trash_empty`, `settings_get`,
 `settings_resolved_db_path`, `settings_choose_db_location`, `settings_save`,
 `app_restart`, plus window helpers `win_outer_position` (drag-start logical
-coordinates), `win_snap_move` (magnetic edge-snap move), `win_set_size`,
+coordinates), `win_snap_move` (magnetic snap move — screen work-area edges,
+plus collapsed-memo-to-collapsed-memo edges when the dragged memo is itself
+collapsed), `win_set_size`,
 `win_set_min_size`, `win_set_size_onscreen` (nudge origin back on-screen if
 expanding would spill off the monitor), `win_show` (reveal after applying the
 final size on collapsed-memo restore), `win_set_always_on_top`.

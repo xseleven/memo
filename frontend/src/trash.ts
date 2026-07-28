@@ -1,4 +1,4 @@
-import { invoke, type Memo } from "./tauri.ts";
+import { invoke, currentWindow, type Memo } from "./tauri.ts";
 
 export async function mountTrash(): Promise<void> {
   const app = document.getElementById("app")!;
@@ -69,6 +69,8 @@ export async function mountTrash(): Promise<void> {
       )
       .join("");
   }
+
+  await currentWindow().listen("trash-changed", () => void refresh());
 
   await refresh();
 }

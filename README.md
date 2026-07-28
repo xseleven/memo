@@ -82,6 +82,9 @@ launch-on-Windows-startup.
   the screen work area); resize from the bottom-right grip.
   - The window is created `resizable: false` to disable Windows Aero Snap, and
     uses custom delta-driven movement instead.
+  - **Collapsed memos snap to each other** — drag a minimized memo near
+    another and their edges stick together (side-by-side, stacked, or
+    flush-aligned), so you can arrange them into tidy rows and columns.
 
 ### Persistence
 - **Autosave** — debounced (500ms), on window blur, and on app quit (flush).
