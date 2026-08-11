@@ -45,17 +45,20 @@ opens a small markdown memo window. Built with **Tauri v2** (Rust backend) +
 - `decorations: false`, `skip_taskbar: true`, `resizable: false` (Windows Aero
   Snap requires `WS_THICKFRAME` to work, so non-resizable disables snap
   outright). Programmatic `set_size` works regardless of resizable.
-- **Titlebar**, left → right: `[📝 icon menu ▾] [🎨 color] [🔤 font] [title]` …
-  `[🔒 lock] [📌 pin] [⚊ collapse] [✕ close]`.
-- **Icon menu** (📝): `New memo`, `Lock memo` / `Unlock`, `Save to file…`
-  (native save dialog → `.md`), `Load file…`, `Delete`.
-- **Color picker** (🎨): a grid of post-it palette swatches.
-- **Font picker** (🔤): per-memo `font` (persisted); applied to editor +
+- **Titlebar**, left → right: `[📝 icon menu ▾] [title]` …
+  `[🎨 color] [🔒 lock] [📌 pin] [⚊ collapse] [✕ close]`.
+- **Icon menu** (📝): `New memo`, `Lock memo` / `Unlock`, `Color…`,
+  `Font…`, `Save to file…` (native save dialog → `.md`), `Load file…`,
+  `Delete`.
+- **Color picker** (🎨): a grid of post-it palette swatches. Accessible from
+  both the titlebar button and the `Color…` entry in the icon menu.
+- **Font picker** (📝 → `Font…`): per-memo `font` (persisted); applied to editor +
   preview. Lists **every font installed** on Windows in a searchable dropdown
   (enumerated from the registry by `list_system_fonts`); each entry is
   rendered in its own face; `Default` clears the override.
-- **Hover the title and press F2** → inline rename (input field, full select;
-  saved on `Enter` / blur). Disabled while locked.
+- **Press F2 anywhere in the memo window** (including while editing the
+  content) → inline rename of the title (input field, full select; saved on
+  `Enter` / blur). Disabled while locked, or while a dropdown menu is open.
 - **Title double-click (when expanded)** → collapse. **Double-click a collapsed
   window** → expand. The collapse button also toggles.
 - **Lock** (🔒): session-only guard (not persisted). Toggles
@@ -67,7 +70,7 @@ opens a small markdown memo window. Built with **Tauri v2** (Rust backend) +
   `Move to trash?` then soft-deletes.
 - **Collapse:** hides the content area, shrinks the window height to the
   titlebar, and narrows the width to the title's natural width
-  (icon+title+padding, measured from the DOM). While collapsed, **the font,
+  (icon+title+padding, measured from the DOM). While collapsed, **the color,
   lock, pin, collapse, and close buttons are all hidden** — only the icon menu
   (📝) and the title remain; double-click the titlebar to expand again. The
   expanded size is preserved (tracked in JS, persisted as `width`/`height`) so
@@ -82,14 +85,14 @@ opens a small markdown memo window. Built with **Tauri v2** (Rust backend) +
   deltas instead of `start_resize_dragging`.
 - **Dragging** is done by pressing the titlebar to move the window → JS uses
   the mouse delta to call `win_snap_move` (same pattern as the bottom-right
-  resize grip, coalesced to one IPC per animation frame). When within 16px of
+  resize grip, coalesced to one IPC per animation frame). When within 8px of
   a screen edge of the monitor's work area (taskbar excluded) the window
   **magnetically snaps** to it (`MonitorFromWindow` + `GetMonitorInfoW` work
   area). The window is non-resizable so Aero Snap is off, which is why this
   custom drag is used instead of the OS drag. **When the dragged memo is
   collapsed**, `win_snap_move` also magnetically snaps its edges to the edges
   of sibling collapsed memos (every pairing of left/right and top/bottom is
-  considered when within 16px and the two windows overlap on the
+  considered when within 8px and the two windows overlap on the
   perpendicular axis), so minimized memos stick together into tidy
   rows/columns — side-by-side, stacked, or flush-aligned. Expanded memos are
   never snap targets (a 60px height threshold distinguishes collapsed from
@@ -228,9 +231,12 @@ Tauri commands: `memo_create`, `memo_get`, `memo_save`, `memo_list_active`,
 coordinates), `win_snap_move` (magnetic snap move — screen work-area edges,
 plus collapsed-memo-to-collapsed-memo edges when the dragged memo is itself
 collapsed), `win_set_size`,
-`win_set_min_size`, `win_set_size_onscreen` (nudge origin back on-screen if
-expanding would spill off the monitor), `win_show` (reveal after applying the
-final size on collapsed-memo restore), `win_set_always_on_top`.
+`win_set_min_size`, `win_set_size_anchored` (resize keeping an anchored edge
+fixed: on expand it auto-anchors the edge that would overflow the work area so
+a screen-edge memo grows inward instead of jumping; on collapse the frontend
+passes back the anchor the expand returned, making expand↔collapse reversible
+so the memo's saved position is preserved), `win_show` (reveal after applying
+the final size on collapsed-memo restore), `win_set_always_on_top`.
 
 ---
 

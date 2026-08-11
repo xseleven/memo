@@ -236,6 +236,10 @@ impl Db {
         let color = random_color();
         // New memos adopt the configured default window size. Falls back to NULL
         // (open_memo_window then uses its built-in 300x320 floor) if no row yet.
+        // New memos start PINNED (always_on_top=1) so they surface above other
+        // windows. The schema default stays 0; setting it here (not in the
+        // column default) means restore/trash-restore, which read the saved
+        // value, keep honoring each memo's own pin state.
         let (dw, dh): (Option<f64>, Option<f64>) = conn
             .query_row(
                 "SELECT default_width, default_height FROM settings WHERE id=1",
@@ -244,7 +248,8 @@ impl Db {
             )
             .unwrap_or((None, None));
         conn.execute(
-            "INSERT INTO memos (title, color, width, height, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            "INSERT INTO memos (title, color, width, height, always_on_top, created_at, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, 1, ?5, ?5)",
             params!["Memo", color, dw, dh, ts],
         )?;
         let id = conn.last_insert_rowid();
@@ -327,6 +332,16 @@ WHERE id=?13",
             "DELETE FROM memos WHERE id=?1 AND deleted_at IS NOT NULL",
             params![id],
         )?;
+        Ok(())
+    }
+
+    /// Hard-delete a memo regardless of its `deleted_at` state. Used to bypass
+    /// the trash for memos with no real content (title-only): there is nothing
+    /// worth restoring, so they are removed outright instead of soft-deleted.
+    /// Unlike `purge`, this does NOT require `deleted_at` to be set.
+    pub fn hard_delete(&self, id: i64) -> rusqlite::Result<()> {
+        let conn = self.0.lock().unwrap();
+        conn.execute("DELETE FROM memos WHERE id=?1", params![id])?;
         Ok(())
     }
 

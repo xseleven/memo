@@ -76,7 +76,8 @@ launch-on-Windows-startup.
   opacity conveys state.
 - **Collapse** (⚊) — shrinks to just the titlebar; the expanded size is
   preserved so re-expanding restores it.
-- **Rename** — hover the title and press `F2` (inline rename).
+- **Rename** — press `F2` anywhere in the window (including while editing
+  content) to rename the memo inline.
 - **Color** — randomly assigned from a bright post-it palette.
 - **Drag / resize** — drag from the titlebar (with magnetic edge snapping to
   the screen work area); resize from the bottom-right grip.
@@ -226,7 +227,8 @@ columns idempotently via `ALTER TABLE`.
 |---|---|
 | `Ctrl+Alt+N` | Create a new memo |
 | `Ctrl+Alt+S` | Bring all open memos to the front |
-| `F2` (hover title) | Rename the memo inline |
+| `F2` | Rename the memo inline (works anywhere in the window) |
+| `Esc` | Toggle collapse / expand the memo |
 | Titlebar double-click | Toggle collapse / expand |
 | Tray double-click | Create a new memo |
 

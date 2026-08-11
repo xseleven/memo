@@ -40,7 +40,6 @@ interface Elements {
   titlebar: HTMLElement;
   memoIcon: HTMLButtonElement;
   colorBtn: HTMLButtonElement;
-  fontBtn: HTMLButtonElement;
   title: HTMLElement;
   lock: HTMLButtonElement;
   pin: HTMLButtonElement;
@@ -57,12 +56,16 @@ interface State {
   memo: Memo;
   expanded: { w: number; h: number };
   mode: "edit" | "preview";
-  hoveringTitle: boolean;
   renaming: boolean;
   renameInput: HTMLInputElement | null;
   saveTimer: number | undefined;
   // Session-only guard (not persisted): prevents content/title editing.
   locked: boolean;
+  // Which edges to hold fixed when collapsing, mirroring the anchor the
+  // matching expand chose (see win_set_size_anchored). Reset on user drag/grip
+  // (a manual move redefines "the spot") and re-decided on the next expand.
+  anchorRight: boolean;
+  anchorBottom: boolean;
 }
 
 interface MenuItem {
@@ -78,6 +81,9 @@ export async function mountMemo(id: number): Promise<void> {
   const memo = await invoke<Memo | null>("memo_get", { id });
   if (!memo) {
     document.getElementById("app")!.textContent = `Memo ${id} not found.`;
+    // The window was created hidden (see open_memo_window); reveal it so the
+    // error is visible rather than leaving an invisible zombie window.
+    void invoke("win_show");
     return;
   }
   build(memo);
@@ -93,10 +99,9 @@ function build(memo: Memo): void {
   root.innerHTML = `
     <div class="titlebar" data-el="titlebar">
       <button class="ic icon-btn" data-el="memoIcon" data-dd-trigger title="Menu">📝</button>
-      <button class="ic color-btn" data-el="colorBtn" data-dd-trigger title="Color">🎨</button>
-      <button class="ic font-btn" data-el="fontBtn" data-dd-trigger title="Font">Aa</button>
       <div class="title" data-el="title"></div>
       <div class="btns">
+        <button class="btn color-btn" data-el="colorBtn" data-dd-trigger title="Color">🎨</button>
         <button class="btn lock" data-el="lock" title="Lock editing">🔓</button>
         <button class="btn pin" data-el="pin" title="Always on top">📌</button>
         <button class="btn collapse" data-el="collapse" title="Collapse / expand">⚊</button>
@@ -117,7 +122,6 @@ function build(memo: Memo): void {
     titlebar: q(root, "titlebar"),
     memoIcon: q(root, "memoIcon"),
     colorBtn: q(root, "colorBtn"),
-    fontBtn: q(root, "fontBtn"),
     title: q(root, "title"),
     lock: q(root, "lock"),
     pin: q(root, "pin"),
@@ -139,11 +143,12 @@ function build(memo: Memo): void {
       h: Math.max(memo.height ?? 320, MIN_EXPANDED_H),
     },
     mode: memo.edit_mode ? "edit" : "preview",
-    hoveringTitle: false,
     renaming: false,
     renameInput: null,
     saveTimer: undefined,
     locked: false,
+    anchorRight: false,
+    anchorBottom: false,
   };
 
   els.title.textContent = memo.title;
@@ -158,20 +163,45 @@ function build(memo: Memo): void {
   void applyDefaults();
 
   if (memo.collapsed) {
-    // The window was created HIDDEN by Rust (see open_memo_window) so the
-    // expanded size never flashes. Apply the collapsed size, then reveal the
-    // window at its final collapsed size. `applyCollapsedSize` keeps
+    // The window was created HIDDEN by Rust directly at the collapsed size
+    // (see open_memo_window), so no expanded-size flash on restore. The re-apply
+    // below corrects the OS creation clamp; `applyCollapsedSize` keeps
     // `state.expanded` at the saved DB value above.
     void (async () => {
+      let tbH = 0;
       try {
-        await applyCollapsedSize();
+        tbH = await applyCollapsedSize(false, false);
       } catch (e) {
         console.error("initial collapsed sizing failed", e);
       }
       await invoke("win_show");
+      // Re-apply the size now that the window is live: set_size on a freshly
+      // created hidden window races show() and the OS clamps creation height to
+      // ~31px. A few windows still race the post-show settle, so wait one frame
+      // and re-apply — mirroring session-collapse, the only reliable path to 24px.
+      if (tbH > 0) {
+        await invoke("win_set_size", { width: COLLAPSED_W, height: tbH });
+        await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+        await invoke("win_set_size", { width: COLLAPSED_W, height: tbH });
+      }
     })();
   } else {
-    void invoke("win_set_min_size", { width: MIN_EXPANDED_W, height: MIN_EXPANDED_H });
+    // The window was created HIDDEN by Rust (see open_memo_window) so the saved
+    // geometry + content land before reveal. Apply the expanded min floor, then
+    // `win_show` brings it up fully populated (and foregrounds it — the bump
+    // moved from open_memo_window into win_show so it fires after content is
+    // ready, not before).
+    void (async () => {
+      try {
+        await invoke("win_set_min_size", { width: MIN_EXPANDED_W, height: MIN_EXPANDED_H });
+      } catch (e) {
+        console.error("initial expanded min-size failed", e);
+      }
+      await invoke("win_show");
+      if (state.mode === "edit") {
+        els.editor.focus();
+      }
+    })();
   }
 }
 
@@ -187,7 +217,7 @@ function wire(): void {
   // Drag the window from the titlebar. Memo windows are non-resizable (to block
   // Windows Aero Snap), so they can't use the OS drag-and-snap either; instead
   // we move them manually via `win_snap_move`, which magnetically snaps each
-  // edge to the screen's work area (taskbar excluded) when within ~16px. The
+  // edge to the screen's work area (taskbar excluded) when within ~8px. The
   // target is computed purely from the pointer's screen-space delta (start pos
   // + delta), never read back from the window, so the snap releases cleanly
   // once the pointer leaves the snap zone. As with the corner grip, moves are
@@ -205,6 +235,23 @@ function wire(): void {
     let started = false;
     let pending: { x: number; y: number } | null = null;
     let rafId = 0;
+    // At most one `win_snap_move` IPC in flight at a time. Without this guard,
+    // a frame whose IPC hasn't resolved yet still dispatched a new one next
+    // rAF, so a slow IPC backed the queue up and the window lagged behind the
+    // pointer ("끊기는 느낌"). Now a frame whose target is still pending is
+    // coalesced into the latest pointer position and applied when the in-flight
+    // call resolves — the window always ends where the pointer did.
+    let inFlight = false;
+    const send = (): void => {
+      if (!pending || inFlight) return;
+      const target = pending;
+      pending = null;
+      inFlight = true;
+      void invoke("win_snap_move", target).finally(() => {
+        inFlight = false;
+        if (pending) send();
+      });
+    };
 
     void invoke<[number, number]>("win_outer_position")
       .then((p) => {
@@ -224,12 +271,17 @@ function wire(): void {
           return;
         }
         started = true;
+        // A manual move redefines the memo's spot, so drop any expand-chosen
+        // anchor; the next collapse keeps the (new) top-left until an expand
+        // re-decides.
+        state.anchorRight = false;
+        state.anchorBottom = false;
       }
       pending = { x: wx + (ev.screenX - sx), y: wy + (ev.screenY - sy) };
       if (!rafId) {
         rafId = requestAnimationFrame(() => {
           rafId = 0;
-          if (pending) void invoke("win_snap_move", pending);
+          send();
         });
       }
     };
@@ -242,27 +294,36 @@ function wire(): void {
     document.addEventListener("mouseup", onUp);
   });
 
-  // Title interactions: hover + F2 rename, dblclick toggle collapse.
-  els.title.addEventListener("mouseenter", () => (state.hoveringTitle = true));
-  els.title.addEventListener("mouseleave", () => (state.hoveringTitle = false));
+  // Title interactions: F2 rename (works anywhere in the window, including
+  // while editing the content; ignored when a dropdown menu is open) +
+  // dblclick toggle collapse.
   els.titlebar.addEventListener("dblclick", (e) => {
     if (isOnButton(e.target) || state.renaming) return;
     void toggleCollapse();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "F2" && state.hoveringTitle && !state.renaming && !state.locked) {
+    if (e.key === "F2" && !state.renaming && !state.locked && !openMenuEl) {
       e.preventDefault();
       startRename();
+    } else if (e.key === "Escape") {
+      // Document-scope so ESC also fires when collapsed (the editor is hidden
+      // then, so an editor-bound listener could never expand).
+      e.preventDefault();
+      void toggleCollapse().then(() => {
+        if (!state.memo.collapsed) els.editor.focus();
+      });
     }
   });
 
-  // Left-side icon menu + font picker.
+  // Left-side icon menu (also hosts the font + color pickers).
   els.memoIcon.addEventListener("click", (e) => {
     e.stopPropagation();
     if (state.memo.collapsed) return;
     openDropdown(els.memoIcon, [
       { label: "New memo", action: newMemo },
       { label: state.locked ? "Unlock memo" : "Lock memo", action: toggleLock },
+      { label: "Color…", action: openColorMenu },
+      { label: "Font…", action: () => void openFontMenu() },
       { label: "Save to file…", action: exportFile },
       { label: "Load file…", action: importFile },
       { label: "Delete", action: doDelete },
@@ -272,11 +333,6 @@ function wire(): void {
     e.stopPropagation();
     if (state.memo.collapsed) return;
     openColorMenu();
-  });
-  els.fontBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    if (state.memo.collapsed) return;
-    void openFontMenu();
   });
 
   // Right-side buttons.
@@ -310,12 +366,30 @@ function wire(): void {
   els.grip.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
+    // The grip grows from the top-left, so a following collapse must hold the
+    // top-left too — drop any expand-chosen edge anchor.
+    state.anchorRight = false;
+    state.anchorBottom = false;
     const startX = e.screenX;
     const startY = e.screenY;
     const startW = window.innerWidth;
     const startH = window.innerHeight;
     let pending: { width: number; height: number } | null = null;
     let rafId = 0;
+    // Same in-flight cap as the drag handler: never queue a second
+    // `win_set_size` while one is still pending, or a slow IPC backs up and the
+    // window edges stutter behind the pointer.
+    let inFlight = false;
+    const send = (): void => {
+      if (!pending || inFlight) return;
+      const target = pending;
+      pending = null;
+      inFlight = true;
+      void invoke("win_set_size", target).finally(() => {
+        inFlight = false;
+        if (pending) send();
+      });
+    };
     const onMove = (ev: MouseEvent) => {
       pending = {
         width: Math.max(startW + ev.screenX - startX, MIN_EXPANDED_W),
@@ -324,7 +398,7 @@ function wire(): void {
       if (!rafId) {
         rafId = requestAnimationFrame(() => {
           rafId = 0;
-          if (pending) void invoke("win_set_size", pending);
+          send();
         });
       }
     };
@@ -332,7 +406,14 @@ function wire(): void {
       document.removeEventListener("mousemove", onMove);
       document.removeEventListener("mouseup", onUp);
       if (rafId) cancelAnimationFrame(rafId);
-      state.expanded = { w: window.innerWidth, h: window.innerHeight };
+      // Prefer `pending` over a live read: if a `win_set_size` was in flight at
+      // mouseup with a newer target queued, `window.innerWidth/Height` lags the
+      // final size by one IPC. `pending` is the exact final target; the send()
+      // chain still delivers it to the OS regardless.
+      state.expanded = {
+        w: pending?.width ?? window.innerWidth,
+        h: pending?.height ?? window.innerHeight,
+      };
       scheduleSave();
     };
     document.addEventListener("mousemove", onMove);
@@ -459,7 +540,7 @@ async function openFontMenu(): Promise<void> {
   m.appendChild(search);
   m.appendChild(list);
   document.body.appendChild(m);
-  const r = els.fontBtn.getBoundingClientRect();
+  const r = els.memoIcon.getBoundingClientRect();
   m.style.left = Math.min(r.left, window.innerWidth - m.offsetWidth - 6) + "px";
   m.style.top = r.bottom - 1 + "px";
   openMenuEl = m;
@@ -600,11 +681,12 @@ async function toggleCollapse(): Promise<void> {
 
 // Idempotent: applies the collapsed visuals + size WITHOUT touching
 // `state.expanded` (which on initial load must stay at the saved DB value).
-async function applyCollapsedSize(): Promise<void> {
+// `anchorRight`/`anchorBottom` keep those edges fixed (collapse mirrors the
+// expand anchor); pass false/false on restore so a re-opened memo never moves.
+async function applyCollapsedSize(anchorRight: boolean, anchorBottom: boolean): Promise<number> {
   els.content.classList.add("hidden");
   els.grip.classList.add("hidden");
   els.modeToggle.classList.add("hidden");
-  els.fontBtn.classList.add("hidden");
   els.colorBtn.classList.add("hidden");
   els.lock.classList.add("hidden");
   els.pin.classList.add("hidden");
@@ -616,14 +698,20 @@ async function applyCollapsedSize(): Promise<void> {
   const tbW = COLLAPSED_W;
 
   await invoke("win_set_min_size", { width: COLLAPSED_MIN_W, height: COLLAPSED_MIN_H });
-  await invoke("win_set_size", { width: tbW, height: tbH });
+  await invoke("win_set_size_anchored", {
+    width: tbW,
+    height: tbH,
+    anchorRight,
+    anchorBottom,
+  });
+  return tbH;
 }
 
 async function collapse(): Promise<void> {
   if (state.memo.collapsed) return;
   state.expanded = { w: window.innerWidth, h: window.innerHeight };
   state.memo.collapsed = true;
-  await applyCollapsedSize();
+  await applyCollapsedSize(state.anchorRight, state.anchorBottom);
   scheduleSave();
 }
 
@@ -633,17 +721,23 @@ async function expand(): Promise<void> {
   els.content.classList.remove("hidden");
   els.grip.classList.remove("hidden");
   els.modeToggle.classList.remove("hidden");
-  els.fontBtn.classList.remove("hidden");
   els.colorBtn.classList.remove("hidden");
   els.lock.classList.remove("hidden");
   els.pin.classList.remove("hidden");
   els.collapse.classList.remove("hidden");
   els.del.classList.remove("hidden");
 
-  await invoke("win_set_size_onscreen", {
-    width: state.expanded.w,
-    height: state.expanded.h,
-  });
+  // Grow toward the saved expanded size. The command decides, per edge, whether
+  // growing from the top-left would spill off-screen and — if so — holds that
+  // edge fixed instead of jumping it to the screen edge. It returns the anchors
+  // it applied so the matching collapse mirrors them, making the cycle
+  // reversible: the memo re-collapses to exactly where it was.
+  const [anchorRight, anchorBottom] = await invoke<[boolean, boolean]>(
+    "win_set_size_anchored",
+    { width: state.expanded.w, height: state.expanded.h },
+  );
+  state.anchorRight = anchorRight;
+  state.anchorBottom = anchorBottom;
   // Re-apply the expanded floor so manual resize can't shrink below it.
   await invoke("win_set_min_size", { width: MIN_EXPANDED_W, height: MIN_EXPANDED_H });
   scheduleSave();
@@ -685,9 +779,11 @@ function startRename(): void {
     if (e.key === "Enter") {
       e.preventDefault();
       input.blur();
+      els.editor.focus();
     } else if (e.key === "Escape") {
       e.preventDefault();
       cancel();
+      els.editor.focus();
     }
     e.stopPropagation();
   });
@@ -711,6 +807,9 @@ async function doDelete(): Promise<void> {
   }
   if (!ok) return;
   try {
+    // Flush the latest editor content first: the backend decides soft-delete vs
+    // hard-delete based on the DB content, so unsaved text must reach the DB.
+    await saveNow();
     await invoke("memo_soft_delete", { id: state.memo.id });
   } catch (e) {
     alert("Failed to delete: " + e);

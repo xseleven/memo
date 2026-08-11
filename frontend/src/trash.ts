@@ -62,6 +62,7 @@ export async function mountTrash(): Promise<void> {
           <div class="info">
             <div class="t">${escapeHtml(m.title)}</div>
             <div class="s">${escapeHtml(snippet(m.content))}</div>
+            <div class="d">${escapeHtml(formatDate(m.deleted_at))}</div>
           </div>
           <button class="restore" data-act="restore">Restore</button>
           <button class="purge" data-act="purge">Delete forever</button>
@@ -78,6 +79,13 @@ export async function mountTrash(): Promise<void> {
 function snippet(content: string): string {
   const text = content.replace(/\s+/g, " ").trim();
   return text.length > 80 ? text.slice(0, 80) + "…" : text || "(empty)";
+}
+
+function formatDate(iso: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return "";
+  return d.toLocaleString();
 }
 
 function escapeHtml(s: string): string {

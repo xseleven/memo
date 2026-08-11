@@ -1,7 +1,9 @@
 use crate::db::{self, Db, Memo, SaveMemo, Settings};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, State,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, State,
     WebviewWindow, WebviewWindowBuilder,
 };
 use tauri_plugin_autostart::ManagerExt;
@@ -12,16 +14,30 @@ use tauri_plugin_autostart::ManagerExt;
 const MIN_EXPANDED_W: f64 = 260.0;
 const MIN_EXPANDED_H: f64 = 90.0;
 
+/// Collapsed memo geometry (logical px). Keep in sync with the frontend:
+/// COLLAPSED_W/COLLAPSED_MIN_* in `frontend/src/memo.ts`; COLLAPSED_H is the
+/// titlebar height (`--titlebar-h` in `frontend/index.html`). A collapsed
+/// window is born at this size (hidden) so the frontend never resizes it down
+/// from the expanded size on startup — that resize raced `show()` on a hidden
+/// window and produced a DPI-dependent size mismatch vs session-collapsed
+/// memos.
+const COLLAPSED_W: f64 = 180.0;
+const COLLAPSED_H: f64 = 24.0;
+const COLLAPSED_MIN_W: f64 = 40.0;
+const COLLAPSED_MIN_H: f64 = 20.0;
+
 /// Label for a memo window: `memo-{id}`. The frontend parses the id back out.
 pub fn memo_label(id: i64) -> String {
     format!("memo-{id}")
 }
 
-/// Build (or focus) the window for a memo. The window is created at the EXPANDED
-/// size; a saved-collapsed memo is created HIDDEN and the frontend reveals it
-/// (via `win_show`) only after applying the collapsed size — otherwise the
-/// window would flash its enlarged expanded size on restore (and at a screen
-/// edge Windows may snap/reposition it before the JS can shrink it).
+/// Build (or focus) the window for a memo. The window is ALWAYS created HIDDEN
+/// (`visible(false)`) and revealed by the frontend via `win_show` once it has
+/// applied size/min-size/color/font/content — so the user never sees an empty
+/// or default-size window flash before the saved geometry + content land. A
+/// memo WITH a saved position opens there; a memo WITHOUT one (a brand-new
+/// memo from the hotkey/tray/"New memo" button) opens centered on the cursor,
+/// clamped to the cursor monitor's work area.
 pub fn open_memo_window(app: &AppHandle, memo: &Memo) -> tauri::Result<WebviewWindow> {
     let label = memo_label(memo.id);
     if let Some(w) = app.get_webview_window(&label) {
@@ -30,15 +46,18 @@ pub fn open_memo_window(app: &AppHandle, memo: &Memo) -> tauri::Result<WebviewWi
         return Ok(w);
     }
 
-    let init_w = memo.width.unwrap_or(300.0).max(MIN_EXPANDED_W);
-    let init_h = memo.height.unwrap_or(320.0).max(MIN_EXPANDED_H);
-    // Collapsed windows are far smaller than the expanded min, so start them
-    // with a tiny floor; the frontend lowers it further in applyCollapsedSize()
-    // and re-applies MIN_EXPANDED_* on expand().
-    let (min_w, min_h) = if memo.collapsed {
-        (40.0, 30.0)
+    // Collapsed memos are born directly at their final collapsed size + min
+    // (see COLLAPSED_*); expanded memos at their saved size clamped to the
+    // expanded floor. The frontend re-applies these on collapse/expand.
+    let (init_w, init_h, min_w, min_h) = if memo.collapsed {
+        (COLLAPSED_W, COLLAPSED_H, COLLAPSED_MIN_W, COLLAPSED_MIN_H)
     } else {
-        (MIN_EXPANDED_W, MIN_EXPANDED_H)
+        (
+            memo.width.unwrap_or(300.0).max(MIN_EXPANDED_W),
+            memo.height.unwrap_or(320.0).max(MIN_EXPANDED_H),
+            MIN_EXPANDED_W,
+            MIN_EXPANDED_H,
+        )
     };
 
     let mut builder = WebviewWindowBuilder::new(
@@ -52,16 +71,25 @@ pub fn open_memo_window(app: &AppHandle, memo: &Memo) -> tauri::Result<WebviewWi
     // resizable(false) drops WS_THICKFRAME, which excludes the window from Aero
     // Snap. set_size still works; the corner grip resizes via set_size.
     .resizable(false)
-    .visible(!memo.collapsed)
+    // Always hidden at birth: the frontend calls `win_show` (which also does
+    // the foreground bump) after sizing + mounting content. This avoids the
+    // empty/default-size flash that an immediate `show()` caused on new memos.
+    .visible(false)
     .always_on_top(memo.always_on_top)
     .inner_size(init_w, init_h)
     .min_inner_size(min_w, min_h);
 
     if let (Some(x), Some(y)) = (memo.x, memo.y) {
         builder = builder.position(x, y);
+    } else if let Some(((cx, cy), wa)) = cursor_pos_and_work_area() {
+        // Brand-new memo (no saved position): center it on the cursor and clamp
+        // to the cursor monitor's work area so it opens fully on-screen.
+        let x = (cx - init_w / 2.0).max(wa.left).min(wa.right - init_w);
+        let y = (cy - init_h / 2.0).max(wa.top).min(wa.bottom - init_h);
+        builder = builder.position(x, y);
     }
 
-    builder.build()
+    Ok(builder.build()?)
 }
 
 /// Single-instance trash window (normal OS window, in taskbar).
@@ -213,7 +241,19 @@ pub fn memo_list_active(db: State<'_, Db>) -> Result<Vec<Memo>, String> {
 
 #[tauri::command]
 pub fn memo_soft_delete(id: i64, app: AppHandle, db: State<'_, Db>) -> Result<(), String> {
-    db.soft_delete(id).map_err(|e| e.to_string())?;
+    // A title-only memo (no real content) is hard-deleted outright: there is
+    // nothing worth restoring from the trash, so it never enters the trash.
+    // Everything else is soft-deleted as usual.
+    let empty = db
+        .get(id)
+        .map_err(|e| e.to_string())?
+        .map(|m| m.content.trim().is_empty())
+        .unwrap_or(true);
+    if empty {
+        db.hard_delete(id).map_err(|e| e.to_string())?;
+    } else {
+        db.soft_delete(id).map_err(|e| e.to_string())?;
+    }
     if let Some(w) = app.get_webview_window(&memo_label(id)) {
         // `destroy()` (not `close()`): fully tears down the webview + window so
         // the label is freed immediately. With `close()` the teardown is async, so
@@ -484,7 +524,7 @@ pub fn win_snap_move(
     x: f64,
     y: f64,
 ) -> Result<(), String> {
-    const SNAP_PX: f64 = 16.0;
+    const SNAP_PX: f64 = 8.0;
     // Collapsed memos are just a titlebar (~28-36px tall); expanded memos are
     // >= 90px (MIN_EXPANDED_H). 60px cleanly separates the two.
     const COLLAPSED_H_MAX: f64 = 60.0;
@@ -493,22 +533,25 @@ pub fn win_snap_move(
     let w = size.width as f64 / scale;
     let h = size.height as f64 / scale;
     let wa = work_area(&window, scale);
+    // `outer_position`/`outer_size` include the frameless window's invisible DWM
+    // border; snap on VISIBLE edges (outer inset by these) so memos touch fully.
+    let (dl, dt, dr, db) = visible_insets_logical(&window, scale);
 
     let mut nx = x;
     let mut ny = y;
 
-    // (1) Monitor work-area edge snap.
-    if (nx - wa.left).abs() <= SNAP_PX {
-        nx = wa.left;
+    // (1) Monitor work-area edge snap — snap the VISIBLE edges to the work area.
+    if (nx + dl - wa.left).abs() <= SNAP_PX {
+        nx = wa.left - dl;
     }
-    if ((nx + w) - wa.right).abs() <= SNAP_PX {
-        nx = wa.right - w;
+    if ((nx + w - dr) - wa.right).abs() <= SNAP_PX {
+        nx = wa.right - w + dr;
     }
-    if (ny - wa.top).abs() <= SNAP_PX {
-        ny = wa.top;
+    if (ny + dt - wa.top).abs() <= SNAP_PX {
+        ny = wa.top - dt;
     }
-    if ((ny + h) - wa.bottom).abs() <= SNAP_PX {
-        ny = wa.bottom - h;
+    if ((ny + h - db) - wa.bottom).abs() <= SNAP_PX {
+        ny = wa.bottom - h + db;
     }
 
     // (2) Collapsed-memo sibling snap. Sibling geometry is read fresh each
@@ -516,7 +559,8 @@ pub fn win_snap_move(
     // one window at a time), so sibling reads don't reintroduce a feedback loop.
     if h <= COLLAPSED_H_MAX {
         let self_label = window.label().to_string();
-        let siblings: Vec<(f64, f64, f64, f64)> = app
+        // Each sibling tuple: (outer x, y, w, h, insets l, t, r, b) — all logical.
+        let siblings: Vec<(f64, f64, f64, f64, f64, f64, f64, f64)> = app
             .webview_windows()
             .into_values()
             .filter(|o| o.label() != self_label && o.label().starts_with("memo-"))
@@ -529,11 +573,21 @@ pub fn win_snap_move(
                 if oh > COLLAPSED_H_MAX {
                     return None;
                 }
-                Some((opos.x as f64 / scale, opos.y as f64 / scale, ow, oh))
+                let (il, it, ir, ib) = visible_insets_logical(&o, scale);
+                Some((
+                    opos.x as f64 / scale,
+                    opos.y as f64 / scale,
+                    ow,
+                    oh,
+                    il,
+                    it,
+                    ir,
+                    ib,
+                ))
             })
             .collect();
 
-        apply_sibling_snap(&siblings, &mut nx, &mut ny, w, h, SNAP_PX);
+        apply_sibling_snap(&siblings, &mut nx, &mut ny, w, h, (dl, dt, dr, db), SNAP_PX);
     }
 
     window
@@ -541,33 +595,40 @@ pub fn win_snap_move(
         .map_err(|e| e.to_string())
 }
 
-/// For each sibling rect `(sx, sy, sw, sh)`, consider all pairings of the
-/// dragged window's vertical edges (left/right) with the sibling's vertical
-/// edges; when a pair is within `snap_px` AND the two rects overlap on Y
-/// (with `snap_px` slack so a memo just barely outside still engages), the
-/// smallest delta wins. Symmetric logic runs for horizontal edges with X
-/// overlap. This yields both flush alignment (same-side edges coincide) and
-/// side-by-side / stacked attachment (opposite-side edges touch).
+/// For each sibling rect, consider all pairings of the dragged window's
+/// vertical edges (left/right) with the sibling's vertical edges; when a pair
+/// is within `snap_px` AND the two rects overlap on Y (with `snap_px` slack so
+/// a memo just barely outside still engages), the smallest delta wins.
+/// Symmetric logic runs for horizontal edges with X overlap. This yields both
+/// flush alignment (same-side edges coincide) and side-by-side / stacked
+/// attachment (opposite-side edges touch).
+///
+/// All edges here are VISIBLE edges (each window's outer rect inset by its own
+/// invisible DWM border), so snapped memos touch pixel-for-pixel. The chosen
+/// delta is applied to the OUTER position, which shifts visible and outer edges
+/// equally, so the math stays valid.
 fn apply_sibling_snap(
-    siblings: &[(f64, f64, f64, f64)],
+    siblings: &[(f64, f64, f64, f64, f64, f64, f64, f64)],
     nx: &mut f64,
     ny: &mut f64,
     w: f64,
     h: f64,
+    di: (f64, f64, f64, f64),
     snap_px: f64,
 ) {
-    let d_left = *nx;
-    let d_right = *nx + w;
-    let d_top = *ny;
-    let d_bottom = *ny + h;
+    let (dl, dt, dr, db) = di;
+    let d_left = *nx + dl;
+    let d_right = *nx + w - dr;
+    let d_top = *ny + dt;
+    let d_bottom = *ny + h - db;
     let mut best_x: Option<f64> = None;
     let mut best_y: Option<f64> = None;
 
-    for &(sx, sy, sw, sh) in siblings {
-        let s_left = sx;
-        let s_right = sx + sw;
-        let s_top = sy;
-        let s_bottom = sy + sh;
+    for &(sx, sy, sw, sh, sl, st, sr, sb) in siblings {
+        let s_left = sx + sl;
+        let s_right = sx + sw - sr;
+        let s_top = sy + st;
+        let s_bottom = sy + sh - sb;
 
         // Y overlap with snap_px slack: positive = overlap amount, negative = gap.
         let y_overlap = d_bottom.min(s_bottom) - d_top.max(s_top);
@@ -626,6 +687,77 @@ fn work_area(window: &WebviewWindow, scale: f64) -> WorkArea {
     })
 }
 
+/// Invisible DWM border of a frameless window, per side, in logical px:
+/// (left, top, right, bottom). The visible (colored) content is inset this far
+/// from the outer rect that `outer_position`/`outer_size` report. Returns zeros
+/// if it can't be read (non-Windows, DWM off, or a not-yet-composed window), in
+/// which case snapping falls back to outer edges (the pre-existing behavior).
+///
+/// Cached by scale factor: every memo window is frameless (`decorations:
+/// false`) with identical DWM style, so its visible insets are a pure function
+/// of the scale. Without caching, `win_snap_move` re-queried DWM (plus two
+/// `outer_*`) for the dragged window AND every collapsed sibling on every
+/// animation frame — the dominant per-frame cost during a collapsed-memo drag.
+fn visible_insets_logical(window: &WebviewWindow, scale: f64) -> (f64, f64, f64, f64) {
+    let key = (scale * 100.0).round() as i32;
+    {
+        let cache = insets_cache().lock().unwrap();
+        if let Some(v) = cache.get(&key) {
+            return *v;
+        }
+    }
+    #[cfg(windows)]
+    {
+        // Only cache real measurements — a transient DWM failure returns zeros
+        // (the documented fallback) without poisoning the cache, so the next
+        // frame retries instead of permanently using outer edges.
+        if let Some(v) = win32_frame_insets(window, scale) {
+            insets_cache().lock().unwrap().insert(key, v);
+            return v;
+        }
+    }
+    let _ = window;
+    (0.0, 0.0, 0.0, 0.0)
+}
+
+/// Process-wide DWM insets cache, keyed by `(scale * 100).round()`. One entry
+/// per distinct scale factor (typically 1–2 for a single monitor setup).
+fn insets_cache() -> &'static Mutex<HashMap<i32, (f64, f64, f64, f64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<i32, (f64, f64, f64, f64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[cfg(windows)]
+fn win32_frame_insets(window: &WebviewWindow, scale: f64) -> Option<(f64, f64, f64, f64)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+
+    let hwnd = window.hwnd().ok()?;
+    // DWMWA_EXTENDED_FRAME_BOUNDS = the visible window rect, excluding the
+    // invisible border/shadow region that the plain window rect includes.
+    let mut ext: RECT = unsafe { std::mem::zeroed() };
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd.0 as _,
+            DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+            &mut ext as *mut RECT as *mut _,
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr != 0 {
+        return None;
+    }
+    let p = window.outer_position().ok()?;
+    let s = window.outer_size().ok()?;
+    let outer_right = p.x + s.width as i32;
+    let outer_bottom = p.y + s.height as i32;
+    let il = (ext.left - p.x).max(0) as f64 / scale;
+    let it = (ext.top - p.y).max(0) as f64 / scale;
+    let ir = (outer_right - ext.right).max(0) as f64 / scale;
+    let ib = (outer_bottom - ext.bottom).max(0) as f64 / scale;
+    Some((il, it, ir, ib))
+}
+
 #[cfg(windows)]
 fn win32_work_area(window: &WebviewWindow, scale: f64) -> Option<WorkArea> {
     use windows_sys::Win32::Graphics::Gdi::{
@@ -648,6 +780,58 @@ fn win32_work_area(window: &WebviewWindow, scale: f64) -> Option<WorkArea> {
         right: r.right as f64 / scale,
         bottom: r.bottom as f64 / scale,
     })
+}
+
+/// Mouse cursor position in LOGICAL px and the WORK area (taskbar excluded) of
+/// the monitor the cursor is on, both in logical px. Returns None off-Windows
+/// or if any Win32 call fails (the caller then falls back to the OS default
+/// window placement). Used to open a brand-new memo centered on the cursor.
+fn cursor_pos_and_work_area() -> Option<((f64, f64), WorkArea)> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        };
+        use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut pt: POINT = unsafe { std::mem::zeroed() };
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return None;
+        }
+        // Resolve the monitor the cursor is on (NOT a window's monitor, since
+        // at creation time no window exists yet) and its DPI -> logical scale.
+        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        if hmon.is_null() {
+            return None;
+        }
+        let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) } == 0 {
+            return None;
+        }
+        let mut dpi: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        // GetDpiForMonitor returns an HRESULT; non-zero is a failure. Fall back
+        // to 96 (logical == physical) so placement still works on odd setups.
+        if unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) } != 0 {
+            dpi = 96;
+        }
+        let scale = dpi as f64 / 96.0;
+        let r = mi.rcWork;
+        Some((
+            ((pt.x as f64) / scale, (pt.y as f64) / scale),
+            WorkArea {
+                left: r.left as f64 / scale,
+                top: r.top as f64 / scale,
+                right: r.right as f64 / scale,
+                bottom: r.bottom as f64 / scale,
+            },
+        ))
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn monitor_full_bounds(window: &WebviewWindow, scale: f64) -> Option<WorkArea> {
@@ -675,7 +859,23 @@ pub fn win_set_size(window: WebviewWindow, width: f64, height: f64) -> Result<()
 
 #[tauri::command]
 pub fn win_show(window: WebviewWindow) -> Result<(), String> {
-    window.show().map_err(|e| e.to_string())
+    // Single reveal point for memo windows (all created `visible(false)` by
+    // open_memo_window so the frontend can size + populate them first). This
+    // also forces the window to the FOREGROUND: creation runs on a background
+    // task, so by reveal time the OS has revoked the foreground privilege the
+    // triggering hotkey/click briefly granted — without this nudge the memo
+    // would surface behind whatever currently has focus. The always-on-top bump
+    // (the same trick raise_all_memos uses) steals the foreground; the memo's
+    // real pin state is then restored. If the pin read itself errors, leave the
+    // window on top (still visible) rather than wrongly force-unpinning it.
+    let pin = window.is_always_on_top();
+    let _ = window.set_always_on_top(true);
+    let res = window.show();
+    if let Ok(p) = pin {
+        let _ = window.set_always_on_top(p);
+    }
+    let _ = window.set_focus();
+    res.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -685,60 +885,115 @@ pub fn win_set_min_size(window: WebviewWindow, width: f64, height: f64) -> Resul
         .map_err(|e| e.to_string())
 }
 
-/// Resize the window and, if the new rect would spill off the screen, slide the
-/// origin so the full expanded window stays inside the monitor the memo lives
-/// on. Used when a collapsed memo at a screen edge is expanded: grow toward the
-/// saved (expanded) size and nudge back on-screen by exactly the overflow.
+/// Resize the window to `width`×`height` (logical px) keeping the anchored
+/// edges fixed, so a memo's visual position survives expand/collapse cycles.
+///
+/// Anchor selection:
+/// - `anchor_right` / `anchor_bottom` = `Some(b)`: use `b` — caller-controlled,
+///   used when COLLAPSING to mirror the anchor chosen on the matching expand.
+/// - `None`: decide from overflow — anchor that edge iff growing the window
+///   from its current top-left would spill off the monitor work area (used when
+///   EXPANDING). This keeps the memo's OWN right/bottom edge put (growing
+///   inward) instead of jumping it to the screen edge.
+///
+/// Returns `(anchored_right, anchored_bottom)` so the caller can remember the
+/// choice and pass it back when collapsing — that makes expand↔collapse
+/// reversible, so the memo re-collapses to exactly where it was. The full
+/// window is finally clamped inside the monitor work area (taskbar excluded).
 #[tauri::command]
-pub fn win_set_size_onscreen(
+pub fn win_set_size_anchored(
     window: WebviewWindow,
     width: f64,
     height: f64,
-) -> Result<(), String> {
-    // Snapshot position + monitor BEFORE resizing: a memo that grows at a
-    // screen edge may straddle a second monitor, so reading the monitor
-    // afterwards would pick the wrong one. Clamp against the monitor the memo
-    // currently occupies.
-    let pos = window.outer_position().map_err(|e| e.to_string())?;
-    let monitor = window
-        .current_monitor()
-        .map_err(|e| e.to_string())?
-        .or_else(|| window.primary_monitor().ok().flatten())
-        .ok_or_else(|| "no monitor available".to_string())?;
+    anchor_right: Option<bool>,
+    anchor_bottom: Option<bool>,
+) -> Result<(bool, bool), String> {
+    // Work in logical px against the WORK area (taskbar excluded) — the same
+    // bounds `win_snap_move` snaps to. Using the full monitor bounds instead
+    // let a bottom-edge memo slip behind the taskbar on expand, and a
+    // right/bottom edge drift on re-collapse. Snapshot position + size BEFORE
+    // resizing.
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
-    let new_w = (width * scale).round() as i32;
-    let new_h = (height * scale).round() as i32;
+    let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let outer = window.outer_size().map_err(|e| e.to_string())?;
+    let inner = window.inner_size().map_err(|e| e.to_string())?;
+    let wa = work_area(&window, scale);
+    // Three rects: INNER (client, = `width`/`height` from set_size), OUTER
+    // (inner + constant non-client bw/bh), VISIBLE/DWM (outer inset by
+    // dl,dt,dr,db — what `win_snap_move` snaps). The visible size is NOT width
+    // (client ≠ DWM rect, fixed slack), so visible-coord anchoring drifts.
+    // Anchor on OUTER edges (constant insets ⇒ fixed outer edge ⇒ fixed visible
+    // edge); clamp on VISIBLE edges so a drag-snapped memo stays flush.
+    let (dl, dt, dr, db) = visible_insets_logical(&window, scale);
 
-    let mon_pos = monitor.position();
-    let mon_size = monitor.size();
-    let left = mon_pos.x;
-    let top = mon_pos.y;
-    let right = mon_pos.x + mon_size.width as i32;
-    let bottom = mon_pos.y + mon_size.height as i32;
+    let lx = pos.x as f64 / scale;
+    let ly = pos.y as f64 / scale;
+    let bw = (outer.width - inner.width) as f64 / scale;
+    let bh = (outer.height - inner.height) as f64 / scale;
+    let ow = width + bw;
+    let oh = height + bh;
 
-    let mut x = pos.x;
-    let mut y = pos.y;
-    if x + new_w > right {
-        x = right - new_w;
+    let cur_right = lx + outer.width as f64 / scale;
+    let cur_bottom = ly + outer.height as f64 / scale;
+
+    let anchor_r = anchor_right.unwrap_or(lx + ow - dr > wa.right);
+    let anchor_b = anchor_bottom.unwrap_or(ly + oh - db > wa.bottom);
+
+    let mut nx = if anchor_r { cur_right - ow } else { lx };
+    let mut ny = if anchor_b { cur_bottom - oh } else { ly };
+
+    if nx + ow - dr > wa.right {
+        nx = wa.right - ow + dr;
     }
-    if y + new_h > bottom {
-        y = bottom - new_h;
+    if ny + oh - db > wa.bottom {
+        ny = wa.bottom - oh + db;
     }
-    if x < left {
-        x = left;
+    if nx + dl < wa.left {
+        nx = wa.left - dl;
     }
-    if y < top {
-        y = top;
+    if ny + dt < wa.top {
+        ny = wa.top - dt;
     }
 
-    if x != pos.x || y != pos.y {
+    if (nx - lx).abs() > 0.5 || (ny - ly).abs() > 0.5 {
         window
-            .set_position(PhysicalPosition::new(x, y))
+            .set_position(LogicalPosition::new(nx, ny))
             .map_err(|e| e.to_string())?;
     }
     window
         .set_size(LogicalSize::new(width, height))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    // TEMP DIAGNOSTIC (remove once drift is fixed): appends one line per call to
+    // %TEMP%\memo_anchored.log — insets, pre/post visible edges, decided anchor.
+    {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("memo_anchored.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let (rpx, rpy, rsw, rsh) = match (window.outer_position(), window.outer_size()) {
+                (Ok(p), Ok(s)) => (p.x, p.y, s.width, s.height),
+                _ => (0, 0, 0, 0),
+            };
+            let rl = rpx as f64 / scale;
+            let rt = rpy as f64 / scale;
+            let rrw = rl + rsw as f64 / scale - dr;
+            let rrb = rt + rsh as f64 / scale - db;
+            let _ = writeln!(
+                f,
+                "ar={:?} ab={:?} | req=({},{}) | insets=({},{},{},{}) bw,bh=({},{}) | pre_v=({:.1},{:.1},{:.1},{:.1}) | wa=({:.0},{:.0},{:.0},{:.0}) | decided=({},{}) | out=({:.1},{:.1}) | readback outer_pos=({},{}) size=({},{}) -> visible=({:.1},{:.1},{:.1},{:.1})",
+                anchor_right, anchor_bottom, width, height, dl, dt, dr, db, bw, bh,
+                lx + dl, ly + dt, cur_right - dr, cur_bottom - db,
+                wa.left, wa.top, wa.right, wa.bottom,
+                anchor_r, anchor_b, nx, ny, rpx, rpy, rsw, rsh, rl + dl, rt + dt, rrw, rrb,
+            );
+        }
+    }
+
+    Ok((anchor_r, anchor_b))
 }
 
 #[tauri::command]
@@ -756,12 +1011,22 @@ pub fn win_set_always_on_top(window: WebviewWindow, on_top: bool) -> Result<(), 
 /// GDI, which returns names **localized to the user's UI language** (Korean
 /// Windows shows "맑은 고딕" instead of "Malgun Gothic"). Chromium accepts
 /// localized names in `font-family`, so the value can be used directly.
+///
+/// The installed-font set is process-stable (it only changes when the user
+/// installs/removes fonts, which requires an app restart to matter anyway), so
+/// the enumeration runs ONCE per process and is then cached. Each memo window
+/// calls this when its font picker opens; without caching, N open memos meant N
+/// GDI enumerations of the whole font table.
 #[tauri::command]
 pub fn list_system_fonts() -> Vec<String> {
+    static FONTS: OnceLock<Vec<String>> = OnceLock::new();
+    FONTS.get_or_init(enumerate_system_fonts).clone()
+}
+
+fn enumerate_system_fonts() -> Vec<String> {
     use std::collections::BTreeSet;
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
-    use std::sync::Mutex;
     use windows_sys::Win32::Graphics::Gdi::{
         EnumFontFamiliesExW, GetDC, ReleaseDC, DEFAULT_CHARSET, LOGFONTW, TEXTMETRICW,
     };

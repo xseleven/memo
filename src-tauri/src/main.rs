@@ -161,7 +161,7 @@ fn main() {
             commands::win_set_size,
             commands::win_show,
             commands::win_set_min_size,
-            commands::win_set_size_onscreen,
+            commands::win_set_size_anchored,
             commands::win_set_always_on_top,
             commands::settings_get,
             commands::settings_resolved_db_path,
